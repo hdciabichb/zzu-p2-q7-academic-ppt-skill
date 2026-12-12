@@ -1,0 +1,10 @@
+{
+  "required_slides": 2,
+  "audience": "Synthetic example",
+  "duration_seconds": 120,
+  "slides": [
+    {"role": "cover", "title": "Demonstration study", "body": ["A synthetic presentation example"], "notes": "Introduce the synthetic question.", "seconds": 30, "evidence": ["Synthetic source, title"]},
+    {"role": "result", "title": "Assay increased the measured signal", "body": ["The illustrative values are not real study results."], "seconds": 90, "notes": "Explain the comparison and its limits.", "evidence": ["Synthetic source, table 1"], "visual": {"type": "bar", "categories": ["Control", "Treatment"], "series": [{"name": "Signal", "values": [10, 14]}], "caption": "Synthetic data only"}}
+  ],
+  "qa": [{"question": "Is this real evidence?", "answer": "No, it is only a synthetic interface example.", "pages": [2]}]
+}
