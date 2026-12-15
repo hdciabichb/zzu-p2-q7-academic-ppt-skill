@@ -5,13 +5,18 @@ Usage:
 
 Reads the real pptx (not the preview images) and reports what the scoring
 rubric asks about but a human eye misses: page count, template inheritance,
-text that runs outside the canvas, type below a readable floor, pictures
-stretched away from their native aspect ratio, missing title slots and missing
-page numbers. Writes deck-audit.json next to the report and exits non-zero when
-a hard defect is present.
+text running outside its box, type below a readable floor, pictures stretched
+away from their native aspect ratio, shapes sitting on top of each other,
+empty placeholders, missing title slots and missing page numbers. Writes
+deck-audit.json next to the report and exits non-zero when a hard defect is
+present.
 
-This is a structural check. It cannot judge whether a number matches the paper;
-that still needs a human or agent read against the source.
+The text-fit check is an estimate: it wraps each paragraph greedily at the
+character widths stored in the XML and compares the resulting height with the
+box the shape actually owns. It is deliberately slightly pessimistic, so a
+clean audit means the layout should hold when rendered - but it still cannot
+judge whether a number matches the paper. That needs a human or agent read
+against the source.
 """
 import json
 import sys
@@ -20,12 +25,189 @@ from pathlib import Path
 
 from pptx import Presentation
 from pptx.enum.shapes import PP_PLACEHOLDER, MSO_SHAPE_TYPE
+from pptx.oxml.ns import qn
 from pptx.util import Emu
 
 EMU_PER_INCH = 914400
+EMU_PER_PT = 12700.0
 MIN_TYPE_PT = 8.0
 MAX_PICTURE_DISTORTION = 0.05
 TOLERANCE = Emu(9525)  # 1/100 inch
+LINE_FACTOR = 1.25
+WIDTH_SAFETY = 1.06
+OVERLAP_MIN_IN2 = 0.05
+OVERLAP_MIN_SHARE = 0.03
+DEFAULT_PT = 18.0
+
+
+# ---------------------------------------------------------------------------
+# Text metrics, mirroring slides.py so build and audit agree
+# ---------------------------------------------------------------------------
+
+def char_units(text):
+    return sum(1.0 if ord(ch) > 0x2E7F else 0.52 for ch in text)
+
+
+def tokens(line):
+    out, buf = [], ''
+    for ch in line:
+        if ord(ch) > 0x2E7F:
+            if buf:
+                out.append(buf)
+                buf = ''
+            out.append(ch)
+        elif ch == ' ':
+            if buf:
+                out.append(buf)
+                buf = ''
+            out.append(' ')
+        else:
+            buf += ch
+    if buf:
+        out.append(buf)
+    return out
+
+
+def count_lines(text, size_pt, width_pt):
+    usable = max(12.0, width_pt / WIDTH_SAFETY)
+    total = 0
+    for para in str(text).split('\n'):
+        cur, lines = 0.0, 1
+        for tok in tokens(para):
+            w = char_units(tok) * size_pt
+            if tok == ' ':
+                cur += w
+                continue
+            if cur == 0 or cur + w <= usable:
+                cur += w
+            else:
+                lines += 1
+                cur = w
+        total += lines
+    return max(1, total)
+
+
+A_NS = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
+
+
+def _first_sz(element):
+    try:
+        vals = element.xpath('.//a:lstStyle/a:lvl1pPr/a:defRPr/@sz', namespaces=A_NS)
+        if vals:
+            return float(vals[0]) / 100.0
+        vals = element.xpath('.//a:lvl1pPr/a:defRPr/@sz', namespaces=A_NS)
+        if vals:
+            return float(vals[0]) / 100.0
+    except Exception:
+        pass
+    return None
+
+
+def inherited_pt(shape):
+    """Type size inherited from the layout placeholder and then the master style."""
+    try:
+        idx = shape.placeholder_format.idx
+        ph_type = str(shape.placeholder_format.type)
+    except Exception:
+        return None
+    try:
+        for ph in shape.part.slide.slide_layout.placeholders:
+            if ph.placeholder_format.idx == idx:
+                pt = _first_sz(ph._element)
+                if pt:
+                    return pt
+    except Exception:
+        pass
+    try:
+        styles = shape.part.slide.slide_layout.slide_master._element.find(qn('p:txStyles'))
+        if styles is not None:
+            order = ('p:titleStyle',) if 'TITLE' in ph_type else ('p:bodyStyle', 'p:otherStyle')
+            for tag in order:
+                node = styles.find(qn(tag))
+                if node is not None:
+                    pt = _first_sz(node)
+                    if pt:
+                        return pt
+    except Exception:
+        pass
+    return None
+
+
+def shrink_autofit(shape):
+    """(font scale, PowerPoint-will-shrink-later)."""
+    try:
+        body_pr = shape.text_frame._txBody.find(qn('a:bodyPr'))
+        node = body_pr.find(qn('a:normAutofit')) if body_pr is not None else None
+        if node is None:
+            return 1.0, False
+        scale = node.get('fontScale')
+        if scale is None:
+            return 1.0, True
+        return int(scale) / 100000.0, False
+    except Exception:
+        return 1.0, False
+
+
+def text_fit(shape):
+    """(needed height pt, available height pt) for one text frame."""
+    frame = shape.text_frame
+    ml = frame.margin_left or 0
+    mr = frame.margin_right or 0
+    mt = frame.margin_top or 0
+    mb = frame.margin_bottom or 0
+    default = inherited_pt(shape) or DEFAULT_PT
+    scale, pending = shrink_autofit(shape)
+    if pending:
+        return 0.0, 0.0
+    needed = 0.0
+    for paragraph in frame.paragraphs:
+        sizes = [run.font.size.pt for run in paragraph.runs if run.font.size is not None]
+        size = (max(sizes) if sizes else default) * scale
+        mar_l = 0
+        p_pr = paragraph._p.pPr
+        if p_pr is not None:
+            try:
+                mar_l = int(p_pr.get('marL') or 0)
+            except (TypeError, ValueError):
+                mar_l = 0
+        width_pt = max(24.0, (shape.width - ml - mr - mar_l) / EMU_PER_PT)
+        needed += count_lines(paragraph.text, size, width_pt) * size * LINE_FACTOR
+    available = max(0.0, (shape.height - mt - mb) / EMU_PER_PT)
+    return needed, available
+
+
+# ---------------------------------------------------------------------------
+# Geometry
+# ---------------------------------------------------------------------------
+
+def overlap_in2(a, b):
+    dx = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    dy = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return dx * dy if dx > 0 and dy > 0 else 0.0
+
+
+def shape_box(shape):
+    """Box in EMU; a table is as tall as the sum of its rows, which is what renders."""
+    height = shape.height or 0
+    try:
+        if shape.has_table:
+            height = max(height, sum(row.height for row in shape.table.rows))
+    except Exception:
+        pass
+    return (shape.left or 0, shape.top or 0, shape.width or 0, height)
+
+
+def has_visible_content(shape):
+    try:
+        if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+            return True
+        if shape.has_chart or shape.has_table:
+            return True
+        if shape.has_text_frame and shape.text_frame.text.strip():
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def page_numbers_present(slides):
@@ -54,21 +236,28 @@ def audit(deck_path, report_dir):
         overflow, pictures, texts = [], [], []
         smallest = None
         has_title = False
-        for shape in slide.shapes:
-            left = shape.left or 0
-            top = shape.top or 0
-            box_w = shape.width or 0
-            box_h = shape.height or 0
+        shapes = list(slide.shapes)
+        for shape in shapes:
+            left, top, box_w, box_h = shape_box(shape)
             if (left < -TOLERANCE or top < -TOLERANCE or
                     left + box_w > width + TOLERANCE or top + box_h > height + TOLERANCE):
                 overflow.append(shape.name)
-            if shape.has_text_frame and shape.text_frame.text.strip():
-                sizes = [run.font.size.pt for para in shape.text_frame.paragraphs
-                         for run in para.runs if run.font.size is not None]
-                if sizes:
-                    smallest = min(sizes) if smallest is None else min(smallest, min(sizes))
-                texts.append({'name': shape.name, 'chars': len(shape.text_frame.text.strip()),
-                              'min_pt': min(sizes) if sizes else None})
+            if shape.has_text_frame:
+                text = shape.text_frame.text.strip()
+                if text:
+                    sizes = [run.font.size.pt for para in shape.text_frame.paragraphs
+                             for run in para.runs if run.font.size is not None]
+                    if sizes:
+                        smallest = min(sizes) if smallest is None else min(smallest, min(sizes))
+                    needed, available = text_fit(shape)
+                    if needed > available * 1.03 + 3.0:
+                        hard.append(
+                            'slide %d: text overflows its box in "%s" (needs ~%.0f pt, box holds %.0f pt)'
+                            % (number, shape.name, needed, available)
+                        )
+                    texts.append({'name': shape.name, 'chars': len(text),
+                                  'min_pt': min(sizes) if sizes else None,
+                                  'needed_pt': round(needed, 1), 'available_pt': round(available, 1)})
             if shape.is_placeholder:
                 try:
                     if shape.placeholder_format.type in (PP_PLACEHOLDER.TITLE,
@@ -76,6 +265,25 @@ def audit(deck_path, report_dir):
                         has_title = True
                 except (KeyError, ValueError):
                     pass
+                if not (shape.has_text_frame and shape.text_frame.text.strip()):
+                    soft.append('slide %d: empty placeholder "%s" left on the slide' % (number, shape.name))
+            if shape.has_table:
+                table = shape.table
+                col_w = [c.width / 914400.0 for c in table.columns]
+                for ri, row in enumerate(table.rows):
+                    row_h = row.height / 914400.0
+                    need_row = 0.0
+                    for ci, cell in enumerate(row.cells):
+                        sizes = [r.font.size.pt for p in cell.text_frame.paragraphs
+                                 for r in p.runs if r.font.size is not None]
+                        size = max(sizes) if sizes else 13.0
+                        lines = count_lines(cell.text, size, max(12.0, (col_w[ci] - 0.22) * 72.0))
+                        need_row = max(need_row, lines * size * LINE_FACTOR / 72.0 + 0.14)
+                    if need_row > row_h + 0.08:
+                        hard.append(
+                            'slide %d: table row %d is too short for its text (needs ~%.2f in, row is %.2f in)'
+                            % (number, ri, need_row, row_h)
+                        )
             if shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
                 try:
                     native_w, native_h = shape.image.size
@@ -88,6 +296,17 @@ def audit(deck_path, report_dir):
                             hard.append(f'slide {number}: picture "{shape.name}" stretched {distortion:.1%}')
                 except (AttributeError, ValueError):
                     pass
+
+        visible = [(s.name, shape_box(s)) for s in shapes if has_visible_content(s)]
+        for i in range(len(visible)):
+            for j in range(i + 1, len(visible)):
+                name_a, box_a = visible[i]
+                name_b, box_b = visible[j]
+                area = overlap_in2(box_a, box_b) / (914400.0 ** 2)
+                smaller = min(box_a[2] * box_a[3], box_b[2] * box_b[3]) / (914400.0 ** 2)
+                if area > OVERLAP_MIN_IN2 and area > smaller * OVERLAP_MIN_SHARE:
+                    hard.append('slide %d: "%s" overlaps "%s" by %.2f in2' % (number, name_a, name_b, area))
+
         if overflow:
             hard.append(f'slide {number}: {len(overflow)} shape(s) outside the canvas: {overflow[:4]}')
         if smallest is not None and smallest < MIN_TYPE_PT:
@@ -96,7 +315,7 @@ def audit(deck_path, report_dir):
             soft.append(f'slide {number}: no title placeholder')
         pages.append({'page': number, 'shapes': len(slide.shapes), 'text_runs': len(texts),
                       'min_pt': smallest, 'title_slot': has_title, 'overflow': overflow,
-                      'pictures': pictures})
+                      'pictures': pictures, 'texts': texts})
 
     notes = page_numbers_present(slides)
     if len(slides) >= 3 and notes < len(slides) - 1:
