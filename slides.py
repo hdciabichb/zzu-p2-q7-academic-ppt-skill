@@ -20,6 +20,7 @@ from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+from pptx.enum.text import PP_ALIGN
 from pptx.dml.color import RGBColor
 from pptx.oxml.ns import qn
 from pptx.util import Inches, Pt
@@ -27,6 +28,7 @@ from pptx.util import Inches, Pt
 EMU_PER_PT = 12700.0
 LINE_FACTOR = 1.25
 WIDTH_SAFETY = 1.06
+VISUAL_TYPES = ('image', 'table', 'bar', 'line')
 
 
 def digest(path):
@@ -240,7 +242,7 @@ def drop_empty_placeholders(slide):
 # ---------------------------------------------------------------------------
 
 def inspect(path, out):
-    deck = Presentation(path)
+    deck = open_deck(path, 'pptx')
     report = {'source_sha256': digest(path), 'slide_size_inches': [deck.slide_width / 914400, deck.slide_height / 914400],
               'masters': len(deck.slide_masters), 'layouts': [], 'slides': []}
     for index, layout in enumerate(deck.slide_layouts):
@@ -368,7 +370,8 @@ def add_visual(slide, visual, base, canvas, occupied, slide_w, slide_h):
     if kind == 'image':
         path = (base / visual['path']).resolve()
         if not path.is_file():
-            raise FileNotFoundError(path)
+            raise FileNotFoundError(
+                'image not found: %s (resolved relative to %s); fix "path" or add the file' % (path, base))
         from PIL import Image
         with Image.open(path) as image:
             ratio = image.width / image.height
@@ -410,7 +413,7 @@ def add_visual(slide, visual, base, canvas, occupied, slide_w, slide_h):
     elif kind in {'bar', 'line'}:
         add_chart(slide, visual, X, Y, Wv, Hv)
     else:
-        raise ValueError('Unsupported visual type: ' + visual['type'])
+        raise ValueError('unsupported visual type %r; allowed: %s' % (visual['type'], ', '.join(VISUAL_TYPES)))
     return [round(v, 3) for v in box], warnings
 
 
@@ -463,86 +466,182 @@ def replace_in_frame(frame, before, after):
         raise ValueError('Unable to replace selector.')
 
 
+def open_deck(path, what='deck'):
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError('%s file not found: %s' % (what, p))
+    try:
+        return Presentation(str(p))
+    except Exception as exc:
+        raise ValueError('cannot open %s %s as .pptx (%s); check it is a real PowerPoint file' % (what, p, exc)) from None
+
+
+def validate_plan(plan):
+    """Fail early with a message naming the slide and the bad field."""
+    if not isinstance(plan, dict):
+        raise ValueError('plan must be a JSON object with a "slides" array')
+    pages = plan.get('slides')
+    if not isinstance(pages, list) or not pages:
+        raise ValueError('plan needs a non-empty "slides" array')
+    required = plan.get('required_slides')
+    if required is not None and len(pages) != required:
+        raise ValueError('slide count %d does not match required_slides %s' % (len(pages), required))
+    for number, page in enumerate(pages, 1):
+        if not isinstance(page, dict):
+            raise ValueError('slide %d must be an object' % number)
+        if not str(page.get('title', '')).strip():
+            raise ValueError('slide %d: missing non-empty "title"' % number)
+        visual = page.get('visual')
+        if visual is None:
+            continue
+        if not isinstance(visual, dict):
+            raise ValueError('slide %d: "visual" must be an object' % number)
+        kind = visual.get('type')
+        if kind not in VISUAL_TYPES:
+            raise ValueError('slide %d: unknown visual type %r; allowed: %s' % (number, kind, ', '.join(VISUAL_TYPES)))
+        if kind == 'image' and not visual.get('path'):
+            raise ValueError('slide %d: image visual needs "path"' % number)
+        if kind == 'table':
+            rows = visual.get('rows')
+            if not isinstance(rows, list) or not rows or not all(isinstance(r, list) for r in rows):
+                raise ValueError('slide %d: table visual needs a non-empty "rows" array of arrays' % number)
+        if kind in {'bar', 'line'}:
+            cats, series = visual.get('categories'), visual.get('series')
+            if not isinstance(cats, list) or not cats:
+                raise ValueError('slide %d: %s visual needs a non-empty "categories" array' % (number, kind))
+            if not isinstance(series, list) or not series:
+                raise ValueError('slide %d: %s visual needs a non-empty "series" array' % (number, kind))
+            for item in series:
+                if not isinstance(item, dict) or 'name' not in item or not isinstance(item.get('values'), list):
+                    raise ValueError('slide %d: each %s series needs "name" and a "values" array' % (number, kind))
+                if len(item['values']) != len(cats):
+                    raise ValueError('slide %d: series %r has %d values for %d categories'
+                                     % (number, item.get('name'), len(item['values']), len(cats)))
+        if 'box' in visual and not (isinstance(visual['box'], list) and len(visual['box']) == 4):
+            raise ValueError('slide %d: "box" must be [left, top, width, height] in inches' % number)
+
+
+def has_number_placeholder(slide):
+    for shape in slide.placeholders:
+        try:
+            if 'SLIDE_NUMBER' in str(shape.placeholder_format.type):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def add_page_number(slide, number, W, H):
+    """Draw the page number the layout expects but add_slide never clones."""
+    text = str(number)
+    for shape in slide.shapes:
+        if shape.has_text_frame and shape.text_frame.text.strip() == text:
+            return False
+    frame = slide.shapes.add_textbox(Inches(W - 1.30), Inches(H - 0.45), Inches(0.85), Inches(0.30)).text_frame
+    frame.word_wrap = False
+    paragraph = frame.paragraphs[0]
+    paragraph.alignment = PP_ALIGN.RIGHT
+    run = paragraph.add_run()
+    run.text = text
+    run.font.size = Pt(10)
+    return True
+
+
+def _build_page(deck, page, number, plan_file, template, W, H, add_numbers):
+    slide = deck.slides.add_slide(choose_layout(deck, page))
+    page_warnings = []
+    title = find_placeholder(slide, 'title')
+    if title is None:
+        title = slide.shapes.add_textbox(Inches(0.55), Inches(0.3), Inches(W - 1.1), Inches(0.75))
+        tw, th = usable_box(title)
+        write_text(title, page['title'], fit_size(page['title'], tw, th, 26 if len(page['title']) < 48 else 22, 16), True)
+    else:
+        # Template titles inherit the master size, which can be far too large for the
+        # placeholder box. Keep the inherited size when it fits; shrink only when needed.
+        tw, th = usable_box(title)
+        inherited = inherited_pt(title, 44.0)
+        fitted = fit_size(page['title'], tw, th, inherited, 16)
+        if fitted < inherited - 0.01:
+            write_text(title, page['title'], fitted, None)
+            page_warnings.append('title reduced from %.0f pt to %.0f pt to fit its placeholder' % (inherited, fitted))
+        else:
+            write_text(title, page['title'], None, None)
+    visual = page.get('visual')
+    body = page.get('body', [])
+    if isinstance(body, list):
+        body = '\n'.join(str(p) for p in body)
+    if body:
+        placeholder = find_placeholder(slide, 'subtitle' if page.get('role') in {'cover', 'title'} else 'body')
+        body_from_template = template is not None and placeholder is not None and placeholder != title
+        if placeholder is None or placeholder == title:
+            box = [0.65, 1.45, W * (0.42 if visual else 0.85), H - 2.0]
+            placeholder = slide.shapes.add_textbox(*[Inches(v) for v in box])
+        elif visual and placeholder.width / 914400 > W * 0.58:
+            placeholder.width = Inches(W * 0.42)
+        bw, bh = usable_box(placeholder, pad_in=0.30)
+        area = (bw / 914400) * (bh / 914400)
+        start = max(14, min(22, int(16 + area / 7 - len(body) / 95)))
+        if body_from_template:
+            start = min(inherited_pt(placeholder, 18.0), 22.0)
+        size = fit_size(body, bw, bh, start, 11)
+        if size < start - 0.01:
+            page_warnings.append('body reduced from %.0f pt to %.0f pt to fit its placeholder' % (start, size))
+        write_text(placeholder, body, size)
+    box_in = None
+    if visual:
+        canvas = visual.get('box') or ([W * 0.50, 1.45, W * 0.43, H - 2.25] if body else [0.85, 1.35, W - 1.7, H - 2.1])
+        box_in, visual_warnings = add_visual(slide, visual, plan_file.parent, canvas, occupied_boxes(slide), W, H)
+        page_warnings.extend(visual_warnings)
+        if visual.get('caption'):
+            cap_w = box_in[2]
+            cap_pt = 10.0
+            cap_lines = count_lines(visual['caption'], cap_pt, max(24.0, cap_w * 72 - 14.4))
+            cap_h = max(0.30, cap_lines * cap_pt * LINE_FACTOR / 72.0 + 0.08)
+            cap_top = box_in[1] + box_in[3] + 0.05
+            if cap_top + cap_h > H - 0.05:
+                cap_top = max(0.05, H - 0.05 - cap_h)
+            cap = slide.shapes.add_textbox(Inches(box_in[0]), Inches(cap_top), Inches(cap_w), Inches(cap_h))
+            write_text(cap, visual['caption'], cap_pt)
+    removed = drop_empty_placeholders(slide)
+    if removed:
+        page_warnings.append('removed empty placeholders: ' + ', '.join(removed))
+    number_added = False
+    if add_numbers and page.get('role') not in {'cover', 'title'} and not has_number_placeholder(slide):
+        number_added = add_page_number(slide, number, W, H)
+    if page.get('notes') or page.get('evidence'):
+        slide.notes_slide.notes_text_frame.text = make_notes(page)
+    return {'page': number, 'role': page.get('role'), 'title': page['title'],
+            'layout': slide.slide_layout.name, 'evidence': page.get('evidence', []),
+            'seconds': page.get('seconds'), 'visual_type': visual.get('type') if visual else None,
+            'visual_box': box_in, 'page_number': number_added, 'warnings': page_warnings}
+
+
 def build(plan_file, target, template=None):
     plan_file = Path(plan_file)
-    plan = json.loads(plan_file.read_text(encoding='utf-8'))
+    if not plan_file.is_file():
+        raise ValueError('plan file not found: %s' % plan_file)
+    try:
+        plan = json.loads(plan_file.read_text(encoding='utf-8'))
+    except json.JSONDecodeError as exc:
+        raise ValueError('plan is not valid JSON (%s): %s' % (plan_file, exc)) from None
+    validate_plan(plan)
     pages = plan['slides']
-    if not pages:
-        raise ValueError('Plan has no slides.')
-    if plan.get('required_slides') and len(pages) != plan['required_slides']:
-        raise ValueError('Slide count does not match required_slides.')
-    deck = Presentation(template) if template else Presentation()
+    deck = open_deck(template, 'template') if template else Presentation()
     if template:
         clear_example_slides(deck)
     else:
         deck.slide_width = Inches(13.333)
         deck.slide_height = Inches(7.5)
     W, H = deck.slide_width / 914400, deck.slide_height / 914400
-    report = {'plan_sha256': digest(plan_file), 'template_sha256': digest(template) if template else None, 'pages': []}
+    add_numbers = bool(plan.get('page_numbers', len(pages) >= 3))
+    report = {'plan_sha256': digest(plan_file), 'template_sha256': digest(template) if template else None,
+              'page_numbers': add_numbers, 'pages': []}
     for number, page in enumerate(pages, 1):
-        slide = deck.slides.add_slide(choose_layout(deck, page))
-        page_warnings = []
-        title = find_placeholder(slide, 'title')
-        if title is None:
-            title = slide.shapes.add_textbox(Inches(0.55), Inches(0.3), Inches(W - 1.1), Inches(0.75))
-            tw, th = usable_box(title)
-            write_text(title, page['title'], fit_size(page['title'], tw, th, 26 if len(page['title']) < 48 else 22, 16), True)
-        else:
-            # Template titles inherit the master size, which can be far too large for the
-            # placeholder box. Keep the inherited size when it fits; shrink only when needed.
-            tw, th = usable_box(title)
-            inherited = inherited_pt(title, 44.0)
-            fitted = fit_size(page['title'], tw, th, inherited, 16)
-            if fitted < inherited - 0.01:
-                write_text(title, page['title'], fitted, None)
-                page_warnings.append('title reduced from %.0f pt to %.0f pt to fit its placeholder' % (inherited, fitted))
-            else:
-                write_text(title, page['title'], None, None)
-        visual = page.get('visual')
-        body = page.get('body', [])
-        if isinstance(body, list):
-            body = '\n'.join(str(p) for p in body)
-        if body:
-            placeholder = find_placeholder(slide, 'subtitle' if page.get('role') in {'cover', 'title'} else 'body')
-            body_from_template = template is not None and placeholder is not None and placeholder != title
-            if placeholder is None or placeholder == title:
-                box = [0.65, 1.45, W * (0.42 if visual else 0.85), H - 2.0]
-                placeholder = slide.shapes.add_textbox(*[Inches(v) for v in box])
-            elif visual and placeholder.width / 914400 > W * 0.58:
-                placeholder.width = Inches(W * 0.42)
-            bw, bh = usable_box(placeholder, pad_in=0.30)
-            area = (bw / 914400) * (bh / 914400)
-            start = max(14, min(22, int(16 + area / 7 - len(body) / 95)))
-            if body_from_template:
-                start = min(inherited_pt(placeholder, 18.0), 22.0)
-            size = fit_size(body, bw, bh, start, 11)
-            if size < start - 0.01:
-                page_warnings.append('body reduced from %.0f pt to %.0f pt to fit its placeholder' % (start, size))
-            write_text(placeholder, body, size)
-        box_in = None
-        if visual:
-            canvas = visual.get('box') or ([W * 0.50, 1.45, W * 0.43, H - 2.25] if body else [0.85, 1.35, W - 1.7, H - 2.1])
-            box_in, visual_warnings = add_visual(slide, visual, plan_file.parent, canvas, occupied_boxes(slide), W, H)
-            page_warnings.extend(visual_warnings)
-            if visual.get('caption'):
-                cap_w = box_in[2]
-                cap_pt = 10.0
-                cap_lines = count_lines(visual['caption'], cap_pt, max(24.0, cap_w * 72 - 14.4))
-                cap_h = max(0.30, cap_lines * cap_pt * LINE_FACTOR / 72.0 + 0.08)
-                cap_top = box_in[1] + box_in[3] + 0.05
-                if cap_top + cap_h > H - 0.05:
-                    cap_top = max(0.05, H - 0.05 - cap_h)
-                cap = slide.shapes.add_textbox(Inches(box_in[0]), Inches(cap_top), Inches(cap_w), Inches(cap_h))
-                write_text(cap, visual['caption'], cap_pt)
-        removed = drop_empty_placeholders(slide)
-        if removed:
-            page_warnings.append('removed empty placeholders: ' + ', '.join(removed))
-        if page.get('notes') or page.get('evidence'):
-            slide.notes_slide.notes_text_frame.text = make_notes(page)
-        report['pages'].append({'page': number, 'role': page.get('role'), 'title': page['title'],
-                                'layout': slide.slide_layout.name, 'evidence': page.get('evidence', []),
-                                'seconds': page.get('seconds'), 'visual_type': visual.get('type') if visual else None,
-                                'visual_box': box_in, 'warnings': page_warnings})
+        try:
+            info = _build_page(deck, page, number, plan_file, template, W, H, add_numbers)
+        except (ValueError, FileNotFoundError, KeyError) as exc:
+            raise ValueError('slide %d ("%s"): %s' % (number, str(page.get('title', ''))[:48], exc)) from None
+        report['pages'].append(info)
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
     deck.save(target)
@@ -555,65 +654,94 @@ def build(plan_file, target, template=None):
 def revise(start, edits_file, target):
     if Path(start).resolve() == Path(target).resolve():
         raise ValueError('Write a new version; retain the starting deck.')
-    deck = Presentation(start)
-    actions = json.loads(Path(edits_file).read_text(encoding='utf-8'))
+    deck = open_deck(start, 'starting deck')
+    try:
+        actions = json.loads(Path(edits_file).read_text(encoding='utf-8'))
+    except json.JSONDecodeError as exc:
+        raise ValueError('edits file is not valid JSON (%s): %s' % (edits_file, exc)) from None
+    if not isinstance(actions, list) or not actions:
+        raise ValueError('edits file must be a non-empty JSON array of {page, type, ...} objects')
     DECK_W, DECK_H = deck.slide_width / 914400, deck.slide_height / 914400
     changes = []
     for action in actions:
-        page = action['page']
-        if not isinstance(page, int) or not 1 <= page <= len(deck.slides):
-            raise ValueError('Edit page is outside the starting deck.')
-        slide = deck.slides[page - 1]
-        kind = action['type']
-        extra = {}
-        if kind == 'replace_text':
-            matches = [(i, shape) for i, shape in enumerate(slide.shapes)
-                       if shape.has_text_frame and action['before'] in shape.text
-                       and ('shape_index' not in action or i == action['shape_index'])]
-            if len(matches) != 1:
-                raise ValueError(f'Page {page}: expected exactly one matching text shape, got {len(matches)}')
-            replace_in_frame(matches[0][1].text_frame, action['before'], action['after'])
-        elif kind == 'notes':
-            frame = slide.notes_slide.notes_text_frame
-            if action.get('before') and action['before'] not in frame.text:
-                raise ValueError(f'Page {page}: notes selector missing')
-            frame.text = frame.text.replace(action.get('before', ''), action['after']) if action.get('before') else action['after']
-        elif kind == 'table_cell':
-            tables = [(i, shape.table) for i, shape in enumerate(slide.shapes) if shape.has_table
-                      and ('shape_index' not in action or i == action['shape_index'])]
-            if len(tables) != 1:
-                raise ValueError(f'Page {page}: expected one table')
-            cell = tables[0][1].cell(action['row'], action['column'])
-            if cell.text != action['before']:
-                raise ValueError(f'Page {page}: table cell does not match before text')
-            replace_in_frame(cell.text_frame, action['before'], action['after'])
-        elif kind == 'chart_data':
-            matches = [(i, shape.chart) for i, shape in enumerate(slide.shapes) if shape.has_chart
-                       and ('shape_index' not in action or i == action['shape_index'])]
-            if len(matches) != 1:
-                raise ValueError(f'Page {page}: expected exactly one chart')
-            chart = matches[0][1]
-            if 'before_categories' not in action or 'before_series' not in action:
-                raise ValueError('Chart data edit requires an exact before snapshot.')
-            old_categories = [c.label for c in chart.plots[0].categories]
-            old_series = [{'name': s.name, 'values': list(s.values)} for s in chart.series]
-            if old_categories != action['before_categories'] or old_series != action['before_series']:
-                raise ValueError(f'Page {page}: chart source differs from the edit plan')
-            if len(chart.series) != len(action['series']):
-                raise ValueError(f'Page {page}: series count changed; use native edit')
-            data = CategoryChartData()
-            data.categories = action['categories']
-            for series in action['series']:
-                data.add_series(series['name'], series['values'])
-            chart.replace_data(data)
-        elif kind in {'add_table', 'add_bar'}:
-            visual = {'type': 'table', 'rows': action['rows']} if kind == 'add_table' else {'type': 'bar', 'categories': action['categories'], 'series': action['series']}
-            box_in, warnings = add_visual(slide, visual, Path(edits_file).parent,
-                                          action.get('box', [7.0, 1.6, 5.0, 4.5]),
-                                          occupied_boxes(slide), DECK_W, DECK_H)
-            extra = {'box': box_in, 'warnings': warnings}
-        else:
-            raise ValueError('Unsupported edit type: ' + kind)
+        if not isinstance(action, dict):
+            raise ValueError('each edit must be an object')
+        page = action.get('page')
+        kind = action.get('type')
+        try:
+            if not isinstance(page, int) or not 1 <= page <= len(deck.slides):
+                raise ValueError('page must be an integer within 1..%d' % len(deck.slides))
+            slide = deck.slides[page - 1]
+            extra = {}
+            if kind == 'replace_text':
+                for key in ('before', 'after'):
+                    if key not in action:
+                        raise ValueError('replace_text needs "%s"' % key)
+                matches = [(i, shape) for i, shape in enumerate(slide.shapes)
+                           if shape.has_text_frame and action['before'] in shape.text
+                           and ('shape_index' not in action or i == action['shape_index'])]
+                if len(matches) != 1:
+                    raise ValueError('expected exactly one matching text shape, got %d (add shape_index from inspect)' % len(matches))
+                replace_in_frame(matches[0][1].text_frame, action['before'], action['after'])
+            elif kind == 'notes':
+                if 'after' not in action:
+                    raise ValueError('notes edit needs "after"')
+                frame = slide.notes_slide.notes_text_frame
+                if action.get('before') and action['before'] not in frame.text:
+                    raise ValueError('notes selector "before" not found in the starting notes')
+                frame.text = frame.text.replace(action.get('before', ''), action['after']) if action.get('before') else action['after']
+            elif kind == 'table_cell':
+                for key in ('row', 'column', 'before', 'after'):
+                    if key not in action:
+                        raise ValueError('table_cell needs "%s"' % key)
+                tables = [(i, shape.table) for i, shape in enumerate(slide.shapes) if shape.has_table
+                          and ('shape_index' not in action or i == action['shape_index'])]
+                if len(tables) != 1:
+                    raise ValueError('expected exactly one table, got %d' % len(tables))
+                try:
+                    cell = tables[0][1].cell(action['row'], action['column'])
+                except IndexError:
+                    raise ValueError('table has no cell at row %s, column %s' % (action['row'], action['column']))
+                if cell.text != action['before']:
+                    raise ValueError('table cell text does not match "before"')
+                replace_in_frame(cell.text_frame, action['before'], action['after'])
+            elif kind == 'chart_data':
+                for key in ('before_categories', 'before_series', 'categories', 'series'):
+                    if key not in action:
+                        raise ValueError('chart_data needs "%s"' % key)
+                matches = [(i, shape.chart) for i, shape in enumerate(slide.shapes) if shape.has_chart
+                           and ('shape_index' not in action or i == action['shape_index'])]
+                if len(matches) != 1:
+                    raise ValueError('expected exactly one chart, got %d' % len(matches))
+                chart = matches[0][1]
+                old_categories = [c.label for c in chart.plots[0].categories]
+                old_series = [{'name': s.name, 'values': list(s.values)} for s in chart.series]
+                if old_categories != action['before_categories'] or old_series != action['before_series']:
+                    raise ValueError('chart source differs from the edit plan snapshot')
+                if len(chart.series) != len(action['series']):
+                    raise ValueError('series count changed; use a native edit')
+                data = CategoryChartData()
+                data.categories = action['categories']
+                for series in action['series']:
+                    data.add_series(series['name'], series['values'])
+                chart.replace_data(data)
+            elif kind in {'add_table', 'add_bar'}:
+                if kind == 'add_table':
+                    if not isinstance(action.get('rows'), list) or not action['rows']:
+                        raise ValueError('add_table needs a non-empty "rows" array of arrays')
+                    visual = {'type': 'table', 'rows': action['rows']}
+                else:
+                    if not isinstance(action.get('categories'), list) or not action.get('series'):
+                        raise ValueError('add_bar needs "categories" and "series"')
+                    visual = {'type': 'bar', 'categories': action['categories'], 'series': action['series']}
+                box_in, warnings = add_visual(slide, visual, Path(edits_file).parent,
+                                              action.get('box', [7.0, 1.6, 5.0, 4.5]),
+                                              occupied_boxes(slide), DECK_W, DECK_H)
+                extra = {'box': box_in, 'warnings': warnings}
+            else:
+                raise ValueError('unsupported edit type %r; allowed: replace_text, notes, table_cell, chart_data, add_table, add_bar' % (kind,))
+        except (ValueError, FileNotFoundError, KeyError) as exc:
+            raise ValueError('edit %s on page %s failed: %s' % (kind, page, exc)) from None
         change = {'page': page, 'type': kind, 'evidence': action.get('evidence')}
         change.update(extra)
         changes.append(change)

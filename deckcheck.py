@@ -210,6 +210,61 @@ def has_visible_content(shape):
     return False
 
 
+def explicit_fonts(presentation):
+    names = set()
+    for slide in presentation.slides:
+        for shape in slide.shapes:
+            if shape.has_text_frame:
+                for paragraph in shape.text_frame.paragraphs:
+                    for run in paragraph.runs:
+                        if run.font.name:
+                            names.add(run.font.name)
+            if shape.has_table:
+                for row in shape.table.rows:
+                    for cell in row.cells:
+                        for paragraph in cell.text_frame.paragraphs:
+                            for run in paragraph.runs:
+                                if run.font.name:
+                                    names.add(run.font.name)
+    return sorted(names)
+
+
+def theme_info(deck_path):
+    """Major/minor theme fonts and the colour scheme, read straight from the package."""
+    import zipfile
+    import xml.etree.ElementTree as ET
+    info = {}
+    ns = {'a': 'http://schemas.openxmlformats.org/drawingml/2006/main'}
+    try:
+        with zipfile.ZipFile(deck_path) as package:
+            parts = sorted(n for n in package.namelist() if n.startswith('ppt/theme/') and n.endswith('.xml'))
+            if not parts:
+                return info
+            root = ET.fromstring(package.read(parts[0]))
+            info['part'] = parts[0]
+            for key, path in (('fonts_major', './/a:majorFont/a:latin'), ('fonts_minor', './/a:minorFont/a:latin'),
+                              ('fonts_major_ea', './/a:majorFont/a:ea'), ('fonts_minor_ea', './/a:minorFont/a:ea')):
+                node = root.find(path, ns)
+                info[key] = node.get('typeface') if node is not None else None
+            colors = {}
+            scheme = root.find('.//a:clrScheme', ns)
+            if scheme is not None:
+                for child in scheme:
+                    tag = child.tag.split('}')[-1]
+                    value = None
+                    for sub in child:
+                        if sub.tag.endswith('}srgbClr'):
+                            value = '#' + sub.get('val')
+                        elif sub.tag.endswith('}sysClr'):
+                            value = '#' + (sub.get('lastClr') or '')
+                    if value:
+                        colors[tag] = value
+            info['colors'] = colors
+    except Exception as exc:
+        info['error'] = str(exc)
+    return info
+
+
 def page_numbers_present(slides):
     found = 0
     for slide in slides:
@@ -223,7 +278,7 @@ def page_numbers_present(slides):
     return found
 
 
-def audit(deck_path, report_dir):
+def audit(deck_path, report_dir, require_page_numbers=False):
     deck_path = Path(deck_path)
     report_dir = Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
@@ -318,8 +373,13 @@ def audit(deck_path, report_dir):
                       'pictures': pictures, 'texts': texts})
 
     notes = page_numbers_present(slides)
-    if len(slides) >= 3 and notes < len(slides) - 1:
-        soft.append(f'page numbers found on {notes}/{len(slides)} slides')
+    expected_numbered = max(0, len(slides) - 1)  # a cover is normally left unnumbered
+    if len(slides) >= 3 and notes < expected_numbered:
+        message = f'page numbers found on {notes}/{len(slides)} slides'
+        if require_page_numbers:
+            hard.append(message)
+        else:
+            soft.append(message)
     if len(slides) == 0:
         hard.append('deck has no slides')
 
@@ -331,6 +391,8 @@ def audit(deck_path, report_dir):
         'masters': len(presentation.slide_masters),
         'layout_count': sum(len(master.slide_layouts) for master in presentation.slide_masters),
         'page_number_slides': notes,
+        'fonts_explicit': explicit_fonts(presentation),
+        'theme': theme_info(deck_path),
         'hard_defects': hard,
         'warnings': soft,
         'ok': not hard,
@@ -344,9 +406,12 @@ def audit(deck_path, report_dir):
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit('usage: python deckcheck.py deck.pptx report-dir')
-    report = audit(sys.argv[1], sys.argv[2])
+    args = sys.argv[1:]
+    require_pages = '--require-page-numbers' in args
+    args = [a for a in args if a != '--require-page-numbers']
+    if len(args) != 2:
+        raise SystemExit('usage: python deckcheck.py deck.pptx report-dir [--require-page-numbers]')
+    report = audit(args[0], args[1], require_pages)
     sys.exit(0 if report['ok'] else 1)
 
 
